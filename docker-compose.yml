@@ -1,0 +1,94 @@
+x-common: &common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  volumes:
+    - ./src:/app/src
+    - ${METADATA_HOST_PATH:-./artifacts/uploads}:${METADATA_CONTAINER_PATH:-/app/metadata}
+    - ./artifacts/models:/app/artifacts/models
+    - ./scripts:/app/scripts
+  env_file:
+    - .env
+  environment: &common_env
+    PYTHONPATH: /app
+    METADATA_ROOT: ${METADATA_CONTAINER_PATH:-/app/metadata}
+    WATCHFILES_FORCE_POLLING: "true"
+
+x-gpu: &gpu
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: ${GPU_DRIVER:-nvidia}
+            count: ${GPU_COUNT:-1}
+            capabilities: ["gpu"]
+
+services:
+  server:
+    <<: [*common, *gpu]
+    command: uvicorn src.server.api:app --host ${SERVER_HOST} --port ${SERVER_PORT} --reload --reload-dir src
+    ports:
+      - "${SERVER_PORT}:${SERVER_PORT}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${SERVER_PORT}/api/health"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 20s
+
+  client:
+    <<: *common
+    command: streamlit run src/client/app.py --server.port ${CLIENT_PORT} --server.address ${CLIENT_HOST}
+    ports:
+      - "${CLIENT_PORT}:${CLIENT_PORT}"
+    environment:
+      <<: *common_env
+      API_BASE_URL: "http://${API_HOST}:${SERVER_PORT}/api"
+      WEBHOOK_BASE_URL: "http://webhook:${WEBHOOK_PORT}"
+    depends_on:
+      server:
+        condition: service_healthy
+
+  webhook:
+    <<: *common
+    command: bash -c "uvicorn src.webhook.app:app --host ${WEBHOOK_HOST} --port ${WEBHOOK_PORT} --reload & streamlit run src/webhook/debug_ui.py --server.port ${WEBHOOK_UI_PORT:-8502} --server.address 0.0.0.0"
+    ports:
+      - "${WEBHOOK_PORT}:${WEBHOOK_PORT}"
+      - "${WEBHOOK_UI_PORT:-8502}:${WEBHOOK_UI_PORT:-8502}"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:${WEBHOOK_PORT}/health"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  qdrant:
+    image: qdrant/qdrant:v1.11.1
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${QDRANT_PORT}:${QDRANT_PORT}"
+      - "${QDRANT_GRPC_PORT}:${QDRANT_GRPC_PORT}"
+    volumes:
+      - qdrant_storage:/qdrant/storage
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    env_file:
+      - .env
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT}:${REDIS_PORT}"
+    volumes:
+      - redis_data:/data
+
+  warm-cache:
+    <<: *common
+    profiles: ["warm-cache"]
+    command: ["/bin/bash", "/app/scripts/warm_fastembed_cache.sh"]
+
+volumes:
+  qdrant_storage:
+  redis_data:

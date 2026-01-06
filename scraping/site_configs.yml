@@ -1,0 +1,115 @@
+sites:
+  # Site keys can be any unique identifier (one or more per domain). Keep the
+  # domain in each entry so strategies can still attach by domain.
+  forexfactory.com:
+    domain: "forexfactory.com"
+    # Starting URL for this site
+    start_url: "https://www.forexfactory.com/news"
+    # Crawl depth: 0 = only start_url, 1 = follow links from it, etc.
+    depth: 1
+    # Natural-language rule for which links to follow on this site
+    link_selection_hint: >
+      Only follow links in the News page under the 'Latest Stories' section.
+      Pick story headline links that show source and time. Ignore navigation
+      or utility links like Home, Forums, Trades, Calendar, Market, Brokers,
+      Search, Create Account, Timezone, and any ads.
+    # Cleaning instructions for keeping/dropping content on this site
+    cleaning_hint: >
+      Keep only the 'Latest Stories' news list: headline, source, timestamp,
+      and summary text. Drop navigation (Home, Forums, Trades, Calendar,
+      Market, Brokers, Search), account prompts, ads, calendar listings,
+      market tickers, forum chatter, and any "Latest/Related" widgets inside
+      article pages. Keep only the main article body on detail pages. After
+      cleaning each page, add a 1-2 sentence summary of the main topic at
+      the top under a line starting with "Summary:".
+    # Limit links considered per page (after filtering)
+    max_links_per_page: 50
+    # Whether to stay on this domain when crawling
+    same_domain: false
+    # Safety cap on total pages to crawl for this site
+    max_pages: 40
+
+  boardgamegeek.com:
+    domain: "boardgamegeek.com"
+    # Starting URL for this site
+    start_url: "https://boardgamegeek.com/boardgame/297562/kemet-blood-and-sand"
+    # Crawl depth: 0 = only start_url, 1 = follow links from it, etc.
+    depth: 0
+    # Natural-language rule for which links to follow on this site
+    link_selection_hint: >
+      Only follow links within the main content of the game page (overview,
+      description, rules, components). Ignore navigation, forums, marketplace,
+      ads, and user collection links.
+    # Cleaning instructions for this site
+    cleaning_hint: >
+      The page is from BoardGameGeek and describes a board game.
+      Keep overview/description, gameplay, components, player count,
+      and rules/mechanics. Drop navigation menus, forums, marketplace
+      listings, user collections, login/register prompts, ads, and
+      unrelated links. After cleaning, prepend a 1-2 sentence summary of
+      the main topic under a line starting with "Summary:".
+    # Limit links considered per page (after filtering)
+    max_links_per_page: 10
+    # Whether to stay on this domain when crawling
+    same_domain: true
+    # Safety cap on total pages to crawl for this site
+    max_pages: 5
+
+  boardgamegeek.com.forums:
+    domain: "boardgamegeek.com"
+    # Starting URL for this site
+    start_url: "https://boardgamegeek.com/boardgame/297562/kemet-blood-and-sand/forums/67"
+    # Crawl depth: 0 = only start_url, 1 = follow links from it, etc.
+    depth: 1
+    # Natural-language rule for which links to follow on this site
+    link_selection_hint: >
+      Stay within the Kemet: Blood and Sand strategy forums. Follow topic
+      threads and in-thread pagination that discuss strategy, tactics,
+      rules clarifications, and player tips. Ignore marketplace listings,
+      user profiles, unrelated game forums, ads, navigation, or collection
+      links.
+    # Cleaning instructions for this site
+    cleaning_hint: >
+      Keep forum thread titles and post bodies relevant to strategy/tactics,
+      including quoted rules clarifications and gameplay advice. Drop
+      navigation, breadcrumbs, user badges/avatars, collection buttons,
+      marketplace widgets, ads, and unrelated cross-links. Preserve the
+      text of posts and inline code or lists; remove footer fluff or
+      repetitive UI elements. After cleaning each thread page, prepend a
+      1-2 sentence summary of the main topic under a line starting with
+      "Summary:" specific to the forum content.
+    # Limit links considered per page (after filtering)
+    max_links_per_page: 5
+    # Whether to stay on this domain when crawling
+    same_domain: false
+    # Safety cap on total pages to crawl for this site
+    max_pages: 15
+
+  learn.microsoft.com:
+    domain: "learn.microsoft.com"
+    # Starting URL for this site
+    start_url: "https://learn.microsoft.com/en-us/entra/identity/"
+    # Crawl depth: 0 = only start_url, 1 = follow links from it, etc.
+    depth: 1
+    # Natural-language rule for which links to follow on this site
+    link_selection_hint: >
+      Stay within the Entra ID / identity docs. Prefer conceptual and
+      architecture guidance (design patterns, security, governance,
+      conditional access, SSO, B2B/B2C, hybrid identity, deployment
+      planning). Avoid navigation, breadcrumbs, training/learning paths,
+      marketing pages, release notes, and unrelated Azure product docs.
+    # Cleaning instructions for keeping/dropping content on this site
+    cleaning_hint: >
+      Keep the main article body: headings, paragraphs, bullet lists,
+      callouts, tables, and code/config examples (YAML/JSON/PowerShell)
+      relevant to Entra ID architecture, security, and deployment. Drop
+      navigation bars, table-of-contents sidebars, breadcrumbs, language
+      pickers, feedback sections, ads, and unrelated cross-links. After
+      cleaning, prepend a concise 1-2 sentence summary of the main topic
+      under a line starting with "Summary:".
+    # Limit links considered per page (after filtering)
+    max_links_per_page: 2
+    # Whether to stay on this domain when crawling
+    same_domain: true
+    # Safety cap on total pages to crawl for this site
+    max_pages: 20
