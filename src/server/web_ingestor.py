@@ -1,19 +1,16 @@
 import asyncio
 import json
-import re
-from collections import deque
+import os
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urlparse
 
 import httpx
-from bs4 import BeautifulSoup
 
-try:
-    import trafilatura  # type: ignore
-except ImportError:  # pragma: no cover - optional dependency
-    trafilatura = None  # type: ignore
+from scraping.config_loader import normalize_domain
+from scraping.crawl import crawl_and_clean
+from scraping.site_configs import STRATEGIES
+from scraping.strategies.base import SiteStrategy
 
 from .ingest_common import (
     _attempt_prefix,
@@ -33,270 +30,211 @@ from .job_store import JobStore
 from .source_registry import SourceRegistry
 
 
-DEFAULT_CONTENT_SELECTORS = ["#mainbody", "main", "article", "#main", ".content", "body"]
-DEFAULT_STRIP_SELECTORS = [
-    "nav",
-    "header",
-    "footer",
-    "aside",
-    "form",
-    "script",
-    "style",
-    "noscript",
-    ".sidebar",
-    ".ads",
-    ".ad",
-    ".cookie-banner",
-    ".cookie",
-    ".social-share",
-]
+def _env_int(name: str, default: int) -> int:
+    try:
+        raw = os.getenv(name)
+        if raw is None:
+            return default
+        return int(raw)
+    except Exception:
+        return default
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None:
+        return default
+    return str(raw).lower() not in {"false", "0", "no"}
+
+
+DEFAULT_DEPTH = _env_int("SCRAPE_DEFAULT_DEPTH", 0)
+DEFAULT_MAX_PAGES = _env_int("SCRAPE_DEFAULT_MAX_PAGES", 10)
+DEFAULT_MAX_LINKS_PER_PAGE = _env_int("SCRAPE_DEFAULT_MAX_LINKS_PER_PAGE", 20)
+DEFAULT_SAME_DOMAIN = _env_bool("SCRAPE_DEFAULT_SAME_DOMAIN", True)
+DEFAULT_MODE = os.getenv("SCRAPE_DEFAULT_MODE", "auto").strip() or "auto"
+DEFAULT_LINK_SELECTION_HINT = os.getenv("SCRAPE_DEFAULT_LINK_SELECTION_HINT", "") or ""
+DEFAULT_CLEANING_HINT = os.getenv("SCRAPE_DEFAULT_CLEANING_HINT", "") or ""
+SCRAPE_TIMEOUT_SECONDS = _env_int("SCRAPE_TIMEOUT_SECONDS", 60)
 
 
 @dataclass
-class CrawlConfig:
-    crawl_depth: int = 0
-    same_domain_only: bool = True
-    same_path_prefix_only: bool = True
-    follow_url_patterns: list[re.Pattern[str]] = None  # type: ignore[assignment]
-    max_pages: int = 10
+class ScrapingRuntimeConfig:
+    start_url: str
+    depth: int
+    link_selection_hint: str
+    cleaning_hint: str
+    same_domain: bool
+    max_pages: int
+    max_links_per_page: int
+    mode: str
+    strategy_key: str
+    raw_config: dict[str, Any]
 
 
-@dataclass
-class ScrapeConfig:
-    content_selectors: list[str]
-    strip_selectors: list[str]
-    max_chars: int
-    min_chars: int
+def _coerce_int(value: Any, default: int) -> int:
+    try:
+        return int(value)
+    except Exception:
+        return default
 
 
-def _build_crawl_config(source: dict[str, Any]) -> CrawlConfig:
-    crawling = source.get("crawling") or {}
-    patterns = []
-    for pat in crawling.get("follow_url_patterns") or []:
-        try:
-            patterns.append(re.compile(pat))
-        except re.error:
-            continue
-    return CrawlConfig(
-        crawl_depth=int(crawling.get("crawl_depth") or 0),
-        same_domain_only=bool(crawling.get("same_domain_only", True)),
-        same_path_prefix_only=bool(crawling.get("same_path_prefix_only", True)),
-        follow_url_patterns=patterns,
-        max_pages=int(crawling.get("max_pages") or 10),
-    )
+def _coerce_bool(value: Any, default: bool) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no"}
+    return default
 
 
-def _build_scrape_config(source: dict[str, Any]) -> ScrapeConfig:
-    scraping = source.get("scraping") or {}
-    selectors = scraping.get("content_selector") or []
-    strip_selectors = scraping.get("strip_selectors") or []
-    max_chars = int(scraping.get("max_chars") or 20000)
-    min_chars = int(scraping.get("min_chars") or 300)
-    return ScrapeConfig(
-        content_selectors=[s for s in selectors if s] or DEFAULT_CONTENT_SELECTORS,
-        strip_selectors=[s for s in strip_selectors if s] or DEFAULT_STRIP_SELECTORS,
-        max_chars=max_chars,
-        min_chars=min_chars,
-    )
-
-
-def _normalize_href(base: str, href: str | None) -> str | None:
-    if not href:
-        return None
-    href = href.strip()
-    if href.startswith("#") or href.startswith("mailto:") or href.startswith("javascript:"):
-        return None
-    joined = urljoin(base, href)
-    parsed = urlparse(joined)
-    if parsed.scheme not in ("http", "https"):
-        return None
-    return parsed.geturl()
-
-
-def _should_follow(base_parsed, target_parsed, cfg: CrawlConfig, follow_patterns: list[re.Pattern[str]]) -> bool:
-    if cfg.same_domain_only and target_parsed.netloc != base_parsed.netloc:
-        return False
-    if cfg.same_path_prefix_only and not target_parsed.path.startswith(base_parsed.path):
-        return False
-    if follow_patterns:
-        return any(p.search(target_parsed.geturl()) for p in follow_patterns)
-    return True
-
-
-def _clean_html(html: str, scrape_cfg: ScrapeConfig) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-    for selector in scrape_cfg.strip_selectors:
-        for node in soup.select(selector):
-            node.decompose()
-    candidates = []
-    for selector in scrape_cfg.content_selectors:
-        candidates.extend(soup.select(selector))
-    if not candidates:
-        candidates = [soup.body] if soup.body else []
-    texts: list[str] = []
-    for node in candidates:
-        if not node:
-            continue
-        text = node.get_text(" ", strip=True)
-        if not text:
-            continue
-        texts.append(text)
-    combined = "\n\n".join(texts)
-    combined = re.sub(r"\s+", " ", combined).strip()
-    if len(combined) > scrape_cfg.max_chars:
-        combined = combined[: scrape_cfg.max_chars]
-    if not combined:
-        # Fallback: basic body text without selectors, scripts/styles already stripped.
-        body = soup.body or soup
-        combined = re.sub(r"\s+", " ", body.get_text(" ", strip=True)).strip()
-    return combined
-
-
-def _extract_text(html: str, scrape_cfg: ScrapeConfig, url: str | None) -> str:
-    """Prefer trafilatura for main content; fall back to selector-based extraction."""
-    text = ""
-    if trafilatura is not None:
-        try:
-            extracted = trafilatura.extract(  # type: ignore[attr-defined]
-                html,
-                url=url,
-                include_comments=False,
-                output_format="text",
-            )
-            if extracted:
-                text = extracted.strip()
-        except Exception:
-            text = ""
-    if not text:
-        text = _clean_html(html, scrape_cfg)
-    if not text:
-        # Fallback to meta/JSON-LD descriptions for sites that hide main content.
-        try:
-            soup = BeautifulSoup(html, "html.parser")
-            metas: list[str] = []
-            for attr in ("description", "og:description", "twitter:description"):
-                tag = soup.find("meta", attrs={"name": attr}) or soup.find("meta", attrs={"property": attr})
-                if tag and tag.get("content"):
-                    metas.append(str(tag["content"]).strip())
-            if metas:
-                text = "\n\n".join(metas).strip()
-            if not text:
-                for script in soup.find_all("script", attrs={"type": "application/ld+json"}):
-                    data_raw = script.string or script.get_text() or ""
-                    try:
-                        data = json.loads(data_raw)
-                    except Exception:
-                        continue
-                    if isinstance(data, dict):
-                        desc = data.get("description")
-                        if isinstance(desc, str) and desc.strip():
-                            text = desc.strip()
-                            break
-        except Exception:
-            pass
-    if len(text) > scrape_cfg.max_chars:
-        text = text[: scrape_cfg.max_chars]
-    return text
-
-
-async def _crawl_and_extract(
-    *,
-    source: dict[str, Any],
-    client: httpx.AsyncClient,
-    attempt_prefix: str,
-    source_id: str,
-    verbosity: str,
-    callback_url: str,
-    job_id: str,
-    attempt: int,
-    max_attempts: int | None,
-    emit_events: bool = True,
-) -> tuple[str, dict[str, Any]]:
-    crawl_cfg = _build_crawl_config(source)
-    scrape_cfg = _build_scrape_config(source)
-    start_url = source.get("uri")
+def _build_scraping_runtime_config(source: dict[str, Any]) -> ScrapingRuntimeConfig:
+    manual_meta = source.get("manual_metadata") or {}
+    start_url = manual_meta.get("start_url") or source.get("uri")
     if not start_url:
-        raise ValueError("website source missing required uri")
+        raise ValueError("website source missing required start_url/uri")
 
-    base_parsed = urlparse(start_url)
-    queue: deque[tuple[str, int]] = deque()
-    queue.append((start_url, 0))
-    visited: set[str] = set()
-    kept_texts: list[str] = []
-    pages_fetched = 0
-    pages_kept = 0
-    skipped_pages = 0
-    fallback_texts: list[tuple[int, str, str]] = []
-    follow_patterns = crawl_cfg.follow_url_patterns or []
-    headers = {
-        "User-Agent": "Mozilla/5.0 (compatible; BGGIngestBot/1.0; +https://github.com/)",
-        "Accept-Language": "en-US,en;q=0.8",
+    depth = _coerce_int(manual_meta.get("depth"), DEFAULT_DEPTH)
+    link_hint = str(manual_meta.get("link_selection_hint") or DEFAULT_LINK_SELECTION_HINT)
+    cleaning_hint = str(manual_meta.get("cleaning_hint") or DEFAULT_CLEANING_HINT)
+    same_domain = _coerce_bool(manual_meta.get("same_domain"), DEFAULT_SAME_DOMAIN)
+    max_pages = _coerce_int(manual_meta.get("max_pages"), DEFAULT_MAX_PAGES)
+    max_links_per_page = _coerce_int(
+        manual_meta.get("max_links_per_page"),
+        DEFAULT_MAX_LINKS_PER_PAGE,
+    )
+    mode = str(manual_meta.get("mode") or DEFAULT_MODE).strip() or "auto"
+    domain = normalize_domain(urlparse(start_url).netloc)
+    strategy_key = manual_meta.get("strategy_key") or domain
+
+    raw_config = {
+        "start_url": start_url,
+        "depth": depth,
+        "link_selection_hint": link_hint,
+        "cleaning_hint": cleaning_hint,
+        "same_domain": same_domain,
+        "max_pages": max_pages,
+        "max_links_per_page": max_links_per_page,
+        "mode": mode,
+        "strategy_key": strategy_key,
+        "manual_metadata": manual_meta,
     }
 
-    while queue and pages_fetched < crawl_cfg.max_pages:
-        url, depth = queue.popleft()
-        if url in visited:
-            continue
-        visited.add(url)
+    return ScrapingRuntimeConfig(
+        start_url=start_url,
+        depth=depth,
+        link_selection_hint=link_hint,
+        cleaning_hint=cleaning_hint,
+        same_domain=same_domain,
+        max_pages=max_pages,
+        max_links_per_page=max_links_per_page,
+        mode=mode,
+        strategy_key=strategy_key,
+        raw_config=raw_config,
+    )
+
+
+def _strategy_for(cfg: ScrapingRuntimeConfig) -> SiteStrategy | None:
+    if cfg.strategy_key in STRATEGIES:
+        return STRATEGIES[cfg.strategy_key]
+    domain_key = normalize_domain(urlparse(cfg.start_url).netloc)
+    if domain_key and domain_key in STRATEGIES:
+        return STRATEGIES[domain_key]
+    return STRATEGIES.get("default")
+
+
+def _run_scrape_sync(
+    cfg: ScrapingRuntimeConfig,
+    strategy: SiteStrategy | None,
+) -> tuple[str, dict[str, Any], dict[str, Any]]:
+    strategy_filter = getattr(strategy, "filter_candidates", None)
+    strategy_prep = getattr(strategy, "prep_page", None)
+    mutate = getattr(strategy, "mutate_config", None)
+
+    runtime_cfg = {
+        "start_url": cfg.start_url,
+        "depth": cfg.depth,
+        "link_selection_hint": cfg.link_selection_hint,
+        "cleaning_hint": cfg.cleaning_hint,
+        "same_domain": cfg.same_domain,
+        "max_pages": cfg.max_pages,
+        "max_links_per_page": cfg.max_links_per_page,
+        "mode": cfg.mode,
+        "strategy_key": cfg.strategy_key,
+        "strategy_used": strategy.__class__.__name__ if strategy else None,
+        "manual_metadata": cfg.raw_config.get("manual_metadata"),
+    }
+    if callable(mutate):
         try:
-            resp = await client.get(url, headers=headers)
-            resp.raise_for_status()
-            html = resp.text
-        except Exception as exc:
-            skipped_pages += 1
-            if emit_events:
-                await send_ingest_event(
-                    client,
-                    callback_url,
-                    job_id=job_id,
-                    phase="sources",
-                    event_type="source.fetch_failed",
-                    stage="processing",
-                    severity="warn",
-                    message=f"{attempt_prefix}page fetch failed: {url} ({exc})",
-                    source_id=source_id,
-                    verbosity=verbosity,
-                    details=_with_attempt({"url": url, "depth": depth, "error": str(exc)}, attempt, max_attempts),
-                    accepted=False,
-                )
-            continue
+            runtime_cfg = mutate(dict(runtime_cfg))
+        except Exception:
+            # If mutate fails, keep the base config.
+            runtime_cfg = dict(runtime_cfg)
 
-        pages_fetched += 1
-        text = _extract_text(html, scrape_cfg, url)
-        if len(text) < scrape_cfg.min_chars:
-            skipped_pages += 1
-            if text:
-                fallback_texts.append((len(text), url, text))
-        else:
-            pages_kept += 1
-            kept_texts.append(f"[URL: {url}]\n{text}")
+    start_url = runtime_cfg.get("start_url") or cfg.start_url
+    depth = _coerce_int(runtime_cfg.get("depth"), cfg.depth)
+    link_hint = runtime_cfg.get("link_selection_hint") or cfg.link_selection_hint
+    cleaning_hint = runtime_cfg.get("cleaning_hint") or cfg.cleaning_hint
+    same_domain = _coerce_bool(runtime_cfg.get("same_domain"), cfg.same_domain)
+    max_pages = _coerce_int(runtime_cfg.get("max_pages"), cfg.max_pages)
+    max_links_per_page = _coerce_int(runtime_cfg.get("max_links_per_page"), cfg.max_links_per_page)
+    mode = str(runtime_cfg.get("mode") or cfg.mode).strip() or "auto"
 
-        if depth < crawl_cfg.crawl_depth:
-            soup = BeautifulSoup(html, "html.parser")
-            for link in soup.find_all("a"):
-                href = _normalize_href(url, link.get("href"))
-                if not href or href in visited:
-                    continue
-                parsed = urlparse(href)
-                if _should_follow(base_parsed, parsed, crawl_cfg, follow_patterns):
-                    queue.append((href, depth + 1))
+    results = crawl_and_clean(
+        start_url=start_url,
+        depth=depth,
+        max_pages=max_pages,
+        same_domain=same_domain,
+        max_links_per_page=max_links_per_page,
+        link_selection_hint=link_hint,
+        cleaning_hint=cleaning_hint,
+        filter_candidates=strategy_filter,
+        prep_page=strategy_prep,
+        mode=mode,
+    )
 
-    if not kept_texts and fallback_texts:
-        # Use the longest sub-threshold page to avoid hard-failing on sparse pages.
-        best_len, best_url, best_text = max(fallback_texts, key=lambda t: t[0])
-        kept_texts.append(f"[URL: {best_url}]\n{best_text}")
-        pages_kept = 1
-        skipped_pages = max(0, skipped_pages - 1)
+    combined_parts: list[str] = []
+    for url, text in sorted(results.items()):
+        cleaned = text.strip()
+        if cleaned:
+            combined_parts.append(f"[URL: {url}]\n{cleaned}")
+    combined_text = "\n\n".join(combined_parts).strip()
 
-    combined_text = "\n\n".join(kept_texts).strip()
     stats = {
-        "pages_fetched": pages_fetched,
-        "pages_kept": pages_kept,
-        "skipped_pages": skipped_pages,
+        "pages_fetched": len(results),
+        "pages_kept": len(results),
+        "skipped_pages": 0,
         "total_chars": len(combined_text),
-        "max_pages": crawl_cfg.max_pages,
+        "max_pages": max_pages,
     }
-    return combined_text, stats
+
+    final_config = {
+        **runtime_cfg,
+        "start_url": start_url,
+        "depth": depth,
+        "link_selection_hint": link_hint,
+        "cleaning_hint": cleaning_hint,
+        "same_domain": same_domain,
+        "max_pages": max_pages,
+        "max_links_per_page": max_links_per_page,
+        "mode": mode,
+    }
+
+    return combined_text, stats, final_config
+
+
+async def _scrape_in_thread(cfg: ScrapingRuntimeConfig) -> tuple[str, dict[str, Any], dict[str, Any], str]:
+    strategy = _strategy_for(cfg)
+    try:
+        combined_text, stats, final_config = await asyncio.wait_for(
+            asyncio.to_thread(_run_scrape_sync, cfg, strategy),
+            timeout=SCRAPE_TIMEOUT_SECONDS,
+        )
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"scraping timed out after {SCRAPE_TIMEOUT_SECONDS}s") from exc
+    return combined_text, stats, final_config, strategy.__class__.__name__ if strategy else "default"
 
 
 async def process_web_source(
@@ -349,6 +287,8 @@ async def process_web_source(
         str(manual_meta.get("version")) if manual_meta.get("version") is not None else None
     )
     attempt_prefix = _attempt_prefix(attempt, max_attempts)
+    scraping_cfg = _build_scraping_runtime_config(source)
+
     await send_ingest_event(
         client,
         callback_url,
@@ -360,7 +300,15 @@ async def process_web_source(
         message=f"{attempt_prefix}ingestion in progress: fetch started (doc_type={doc_type or 'website'})",
         source_id=source_id,
         verbosity=verbosity,
-        details=_with_attempt({"uri": source.get("uri"), "doc_type": doc_type}, attempt, max_attempts),
+        details=_with_attempt(
+            {
+                "start_url": scraping_cfg.start_url,
+                "strategy_key": scraping_cfg.strategy_key,
+                "doc_type": doc_type,
+            },
+            attempt,
+            max_attempts,
+        ),
     )
     await update_job_source(
         store,
@@ -371,18 +319,34 @@ async def process_web_source(
         progress=metadata_weight + per_source_progress * progress_index,
     )
 
-    combined_text, stats = await _crawl_and_extract(
-        source=source,
-        client=client,
-        attempt_prefix=attempt_prefix,
-        source_id=source_id,
-        verbosity=verbosity,
-        callback_url=callback_url,
-        job_id=job_id,
-        attempt=attempt,
-        max_attempts=max_attempts,
-        emit_events=True,
-    )
+    try:
+        combined_text, stats, final_scrape_config, strategy_used = await _scrape_in_thread(scraping_cfg)
+    except Exception as exc:
+        await send_ingest_event(
+            client,
+            callback_url,
+            job_id=job_id,
+            phase="sources",
+            event_type="source.fetch_failed",
+            stage="processing",
+            severity="warn",
+            message=f"{attempt_prefix}fetch failed: {exc}",
+            source_id=source_id,
+            verbosity=verbosity,
+            details=_with_attempt(
+                {
+                    "start_url": scraping_cfg.start_url,
+                    "strategy_key": scraping_cfg.strategy_key,
+                    "error": str(exc),
+                    "doc_type": doc_type,
+                },
+                attempt,
+                max_attempts,
+            ),
+            accepted=False,
+        )
+        raise
+
     if not combined_text.strip():
         await update_job_source(
             store,
@@ -408,10 +372,12 @@ async def process_web_source(
         )
         return False
 
+    scrape_config_fingerprint = _sha256_hex(json.dumps(final_scrape_config, sort_keys=True, default=str))
     content_hash = _sha256_hex(combined_text)
     hash_parts = [content_hash]
     if config_fingerprint is not None:
         hash_parts.append(config_fingerprint)
+    hash_parts.append(scrape_config_fingerprint)
     if doc_type:
         hash_parts.append(doc_type)
     effective_hash = _sha256_hex(":".join(hash_parts))
@@ -432,6 +398,9 @@ async def process_web_source(
                 **stats,
                 "content_hash": content_hash,
                 "effective_hash": effective_hash,
+                "scrape_config_fingerprint": scrape_config_fingerprint,
+                "strategy": strategy_used,
+                "start_url": final_scrape_config.get("start_url"),
                 "doc_type": doc_type,
             },
             attempt,
@@ -463,6 +432,7 @@ async def process_web_source(
                 {
                     "content_hash": content_hash,
                     "effective_hash": effective_hash,
+                    "scrape_config_fingerprint": scrape_config_fingerprint,
                 },
                 attempt,
                 max_attempts,
@@ -669,6 +639,8 @@ async def process_web_source(
                 "chunks": len(points),
                 "content_hash": content_hash,
                 "effective_hash": effective_hash,
+                "scrape_config_fingerprint": scrape_config_fingerprint,
+                "strategy": strategy_used,
                 "labeler_model": labeler_model,
                 "pages_kept": stats.get("pages_kept"),
                 "doc_type": doc_type,
@@ -688,22 +660,16 @@ async def probe_web_effective_hash(
     doc_type: str | None,
 ) -> str | None:
     """Best-effort hash probe to support fast-path skip checks."""
-    attempt_prefix = ""
-    source_id = source.get("id") or "unknown"
     try:
-        text, _ = await _crawl_and_extract(
-        source=source,
-        client=client,
-        attempt_prefix=attempt_prefix,
-        source_id=source_id,
-        verbosity="quiet",
-        callback_url="",  # not used for probe
-        job_id="",
-        attempt=1,
-        max_attempts=None,
-        emit_events=False,
-    )
+        scraping_cfg = _build_scraping_runtime_config(source)
+        text, _, final_scrape_config, _ = await _scrape_in_thread(scraping_cfg)
     except Exception:
         return None
+    if not text:
+        return None
     content_hash = _sha256_hex(text)
-    return _sha256_hex(f"{content_hash}:{config_fingerprint}:{doc_type or ''}")
+    scrape_config_fingerprint = _sha256_hex(json.dumps(final_scrape_config, sort_keys=True, default=str))
+    hash_parts = [content_hash, config_fingerprint, scrape_config_fingerprint]
+    if doc_type:
+        hash_parts.append(doc_type)
+    return _sha256_hex(":".join(hash_parts))

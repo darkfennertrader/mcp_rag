@@ -63,9 +63,11 @@ Source processing (PDF)
 - Upsert to Qdrant using a multi-vector schema: `{dense: [...], sparse: {...}}` when sparse enabled. Collections are ensured once up front to avoid racey creation.
 
 Source processing (Website)
-- Crawl from the seed `uri` with configurable depth, same-domain/path guards, optional `follow_url_patterns`, and a `max_pages` cap (defaults to 10).
-- Extract HTML with BeautifulSoup using `scraping.content_selector` (fallback to main/article/body) and strip `scraping.strip_selectors`; drop pages below `scraping.min_chars` and truncate to `scraping.max_chars`.
-- Concatenate kept pages with URL markers, hash the result + config fingerprint, then chunk/embed/label/upsert exactly like the PDF path. Webhook events include fetch/parse stats (pages fetched/kept, chars kept) plus the usual chunk/embed/upsert events.
+- Uses the strategy-based scraper under `src/server/scraping` (static/Playwright hybrid). Per-source knobs come from the manifest `manual_metadata` (`start_url`, `depth`, `link_selection_hint`, `cleaning_hint`, `max_links_per_page`, `max_pages`, `same_domain`, optional `mode`); env defaults (`SCRAPE_DEFAULT_*`, `SCRAPE_TIMEOUT_SECONDS`) only apply when fields are missing.
+- Strategy selection is by `start_url` domain matched against `STRATEGIES` in `scraping/site_configs.py` (falls back to `default`); hooks (`mutate_config`, `filter_candidates`, `prep_page`) are honored. If Playwright is unavailable, the source fails.
+- Scraping/cleaning runs via `asyncio.to_thread` with a 60s timeout to avoid blocking the ingest event loop; multiple website sources still honor the ingest semaphore.
+- Effective hashes now include the scrape config fingerprint (manifest values + strategy-mutated runtime config) so any manifest change for that source forces reingest; unchanged sources on other domains remain cached.
+- Cleaned pages are concatenated with URL markers and then chunked/embedded/labeled/upserted identically to PDFs. Webhook events include strategy name, start_url, and fetch stats.
 
 Retries, progress, and events
 - Per-source retries up to `SOURCE_INGEST_MAX_RETRIES`; fatal sparse/ImportError errors abort retries.
@@ -121,6 +123,13 @@ curl -X POST http://localhost:8000/api/sources_ingest \
 Client & debug UI
 - Streamlit client: `uv run streamlit run src/client/app.py --server.address 0.0.0.0 --server.port 8501` (or via Compose).
 - Webhook debug UI: `http://localhost:${WEBHOOK_UI_PORT:-8502}` shows recent jobs and live SSE stream with filters (phase/severity/job-vs-source/verbosity) and a JSON download button.
+
+Adding a new website / customizing scraping
+- Add a source entry in your manifest (`sources` list) with `doc_type: website` and populate `manual_metadata` keys: `start_url` (required), `depth`, `link_selection_hint`, `cleaning_hint`, `max_links_per_page`, `max_pages`, `same_domain`, optional `mode` (`auto|static|dynamic`), and optional `strategy_key` (defaults to `start_url` domain).
+- Strategy selection is by `start_url` domain (or `strategy_key`) against `scraping/site_configs.py:STRATEGIES`; if no match, `default` is used. To customize behavior, add a new strategy class under `src/server/scraping/strategies/` and register an instance in `scraping/site_configs.py` (keys can be domains or any string you reference via `strategy_key`).
+- Strategy hooks: `filter_candidates(current_url, candidates)` to prune links pre-LLM, `prep_page(page)` for Playwright actions (expand/scroll/click), and `mutate_config(cfg)` to adjust runtime knobs (e.g., force `mode="dynamic"`, cap depth/pages/links). Hooks are applied automatically when the strategy is selected.
+- Defaults: env vars `SCRAPE_DEFAULT_*` and `SCRAPE_TIMEOUT_SECONDS` are used only when a manifest field is missing. Any manifest change for a website source (including strategy or hints) is included in the effective hash and forces reingest for that source.
+- Run ingest as usual (`metadata_ingest` then `sources_ingest`); website scraping runs in threads under the same async semaphore and fails fast if Playwright is unavailable.
 
 Notes and caveats
 - PDF and website sources are implemented; repo ingestion is not available yet. Mixed manifests (pdf + website) are allowed and ingest into a single collection when metadata matches the stored snapshot for the topic. Each source carries `doc_type` in webhook details and Qdrant payloads; repo `doc_type` is still rejected.
